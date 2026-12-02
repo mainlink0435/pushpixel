@@ -160,8 +160,15 @@ func (e *Engine) handleFile(ctx context.Context, path string) error {
 		return err
 	}
 
+	// Track the row we already looked up. The upsert refreshes size/mod-time
+	// but its returned row must not be trusted to identify this file.
+	fileID := record.ID
+	if dbErr == nil {
+		fileID = existing.ID
+	}
+
 	e.dbMu.Lock()
-	err = e.database.UpdateStatus(record.ID, db.StatusUploading, nil, nil)
+	err = e.database.UpdateStatus(fileID, db.StatusUploading, nil, nil)
 	e.dbMu.Unlock()
 	if err != nil {
 		return err
@@ -169,7 +176,7 @@ func (e *Engine) handleFile(ctx context.Context, path string) error {
 
 	job := uploadJob{
 		Path:     path,
-		DBFileID: record.ID,
+		DBFileID: fileID,
 		FileSize: info.Size(),
 	}
 

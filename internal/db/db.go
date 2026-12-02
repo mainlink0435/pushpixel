@@ -112,23 +112,24 @@ func (d *DB) UpsertFile(path string, fileSize int64, modTime time.Time) (*Tracke
 	modTime = modTime.Truncate(time.Second)
 	modStr := modTime.UTC().Format(time.RFC3339)
 
-	result, err := d.db.Exec(`
+	// RETURNING id is required here: last_insert_rowid() is not updated when
+	// the ON CONFLICT clause performs an UPDATE, so LastInsertId() would report
+	// an unrelated row's id for every already-tracked file.
+	var id int64
+	err := d.db.QueryRow(`
 		INSERT INTO tracked_files (absolute_path, file_size, mod_time, status, last_checked_at)
 		VALUES (?, ?, ?, 'pending', ?)
 		ON CONFLICT(absolute_path) DO UPDATE SET
 			file_size = excluded.file_size,
 			mod_time = excluded.mod_time,
 			last_checked_at = excluded.last_checked_at
-	`, path, fileSize, modStr, now.Format(time.RFC3339))
+		RETURNING id
+	`, path, fileSize, modStr, now.Format(time.RFC3339)).Scan(&id)
 	if err != nil {
 		return nil, fmt.Errorf("upsert file: %w", err)
 	}
 
-	id, _ := result.LastInsertId()
-	if id > 0 {
-		return d.GetByID(id)
-	}
-	return d.GetByPath(path)
+	return d.GetByID(id)
 }
 
 func (d *DB) GetByID(id int64) (*TrackedFile, error) {
