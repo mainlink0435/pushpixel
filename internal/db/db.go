@@ -195,6 +195,21 @@ func (d *DB) IncrementRetryCount(id int64) error {
 	return err
 }
 
+// SetMediaItemID records the library item that belongs to a tracked file.
+func (d *DB) SetMediaItemID(id int64, mediaID string) error {
+	_, err := d.db.Exec(`UPDATE tracked_files SET google_media_id = ? WHERE id = ?`, mediaID, id)
+	return err
+}
+
+// ResetToPending clears any recorded upload result and queues the file again.
+func (d *DB) ResetToPending(id int64) error {
+	_, err := d.db.Exec(`
+		UPDATE tracked_files SET status = 'pending', google_media_id = NULL,
+			uploaded_at = NULL, retry_count = 0, error_message = NULL, last_checked_at = ?
+		WHERE id = ?`, time.Now().UTC().Format(time.RFC3339), id)
+	return err
+}
+
 func (d *DB) ResetRetryCount(id int64) error {
 	_, err := d.db.Exec(`UPDATE tracked_files SET retry_count = 0 WHERE id = ?`, id)
 	return err
