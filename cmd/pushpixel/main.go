@@ -16,6 +16,7 @@ import (
 	"github.com/mainLink0435/pushpixel/internal/db"
 	"github.com/mainLink0435/pushpixel/internal/log"
 	"github.com/mainLink0435/pushpixel/internal/monitor"
+	"github.com/mainLink0435/pushpixel/internal/reconcile"
 	"github.com/mainLink0435/pushpixel/internal/sync"
 	"github.com/mainLink0435/pushpixel/internal/webui"
 )
@@ -63,6 +64,10 @@ func main() {
 		os.Exit(1)
 	}
 
+	if flag.Arg(0) == "verify" {
+		os.Exit(runVerify(database, a, flag.Args()[1:]))
+	}
+
 	srv := webui.New(a, cfg.WebUI, database)
 	go func() {
 		if err := srv.Start(); err != nil {
@@ -107,6 +112,52 @@ func main() {
 	cancel()
 	log.Close()
 	time.Sleep(500 * time.Millisecond)
+}
+
+// runVerify compares the database against the library and reports, or with
+// --repair fixes, the rows that do not line up.
+func runVerify(database *db.DB, a *auth.Auth, args []string) int {
+	repair := false
+	for _, arg := range args {
+		if arg != "--repair" {
+			fmt.Fprintf(os.Stderr, "verify: unknown argument %q\n", arg)
+			return 2
+		}
+		repair = true
+	}
+
+	if !a.IsAuthenticated() {
+		fmt.Fprintln(os.Stderr, "verify: not authenticated — sign in through the web UI first")
+		return 2
+	}
+
+	ctx := context.Background()
+	res, err := reconcile.Run(ctx, database, a.HTTPClient(ctx), repair)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "verify: %v\n", err)
+		return 1
+	}
+
+	fmt.Printf("library items:            %d\n", res.LibraryItems)
+	fmt.Printf("database success rows:    %d\n", res.SuccessRows)
+	fmt.Printf("confirmed (id + filename): %d\n", res.Confirmed)
+	fmt.Printf("matched by filename only: %d\n", res.Rematched)
+	fmt.Printf("never uploaded:           %d\n", len(res.Gaps))
+	limit := len(res.Gaps)
+	if limit > 50 {
+		limit = 50
+	}
+	for _, path := range res.Gaps[:limit] {
+		fmt.Printf("  %s\n", path)
+	}
+	if limit < len(res.Gaps) {
+		fmt.Printf("  ... %d more\n", len(res.Gaps)-limit)
+	}
+	if repair {
+		fmt.Printf("repair applied: %d media ids reassigned, %d files re-queued\n", res.Rematched, len(res.GapRows))
+	}
+
+	return 0
 }
 
 func feedFiles(ctx context.Context, database *db.DB, fileCh chan<- string, scanCh <-chan struct{}, authed func() bool) {
