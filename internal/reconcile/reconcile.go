@@ -5,6 +5,7 @@ package reconcile
 import (
 	"context"
 	"fmt"
+	"math/rand"
 	"net/http"
 	"path/filepath"
 	"sort"
@@ -22,7 +23,76 @@ type Result struct {
 	Gaps         []string
 	Reassign     map[int64]string
 	GapRows      []int64
+	// Incomplete is set when the listing returned fewer items than there are
+	// success rows. Google truncates mediaItems.list for large accounts, so a
+	// report built on an incomplete listing must not be used for repair.
+	Incomplete bool
 }
+
+// SampleResult summarises a spot check of individual success rows.
+type SampleResult struct {
+	Checked   int
+	Confirmed int
+	Missing   []string
+	Misnamed  []string
+	MissingID []int64
+}
+
+// LookupFunc fetches one media item by id. found is false when the item no
+// longer exists.
+type LookupFunc func(ctx context.Context, id string) (item sync.MediaItemRef, found bool, err error)
+
+// Sample checks a random selection of success rows by fetching the media id
+// recorded for each one. Unlike Compare it does not enumerate the library, so
+// it stays accurate for accounts of any size: one request per sampled file.
+func Sample(ctx context.Context, database *db.DB, lookup LookupFunc, n int, repair bool) (SampleResult, error) {
+	rows, err := database.ListByStatus(db.StatusSuccess)
+	if err != nil {
+		return SampleResult{}, fmt.Errorf("list success rows: %w", err)
+	}
+
+	rand.Shuffle(len(rows), func(i, j int) { rows[i], rows[j] = rows[j], rows[i] })
+	if n > 0 && len(rows) > n {
+		rows = rows[:n]
+	}
+
+	var res SampleResult
+	for _, row := range rows {
+		res.Checked++
+
+		if row.GoogleMediaID == nil || *row.GoogleMediaID == "" {
+			res.Missing = append(res.Missing, row.AbsolutePath)
+			res.MissingID = append(res.MissingID, row.ID)
+			continue
+		}
+
+		item, found, err := lookup(ctx, *row.GoogleMediaID)
+		if err != nil {
+			return res, err
+		}
+		if !found {
+			res.Missing = append(res.Missing, row.AbsolutePath)
+			res.MissingID = append(res.MissingID, row.ID)
+			continue
+		}
+		if item.Filename != filepath.Base(row.AbsolutePath) {
+			res.Misnamed = append(res.Misnamed, row.AbsolutePath)
+			continue
+		}
+		res.Confirmed++
+	}
+
+	if repair {
+		for _, id := range res.MissingID {
+			if err := database.ResetToPending(id); err != nil {
+				return res, fmt.Errorf("reset row: %w", err)
+			}
+		}
+	}
+
+	return res, nil
+}
+
 
 // Compare matches success rows against library items. A row is confirmed when
 // its recorded media id points at a library item carrying the same filename.
@@ -92,9 +162,14 @@ func Run(ctx context.Context, database *db.DB, client *http.Client, repair bool)
 	}
 
 	res := Compare(rows, items)
+	res.Incomplete = len(items) < len(rows)
 
 	if !repair {
 		return res, nil
+	}
+
+	if res.Incomplete {
+		return res, fmt.Errorf("refusing to repair from an incomplete listing (%d items for %d rows)", len(items), len(rows))
 	}
 
 	for rowID, mediaID := range res.Reassign {

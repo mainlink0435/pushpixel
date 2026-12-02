@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -114,16 +115,39 @@ func main() {
 	time.Sleep(500 * time.Millisecond)
 }
 
-// runVerify compares the database against the library and reports, or with
+// runVerify spot checks the database against the library and reports, or with
 // --repair fixes, the rows that do not line up.
+//
+// By default a random sample of success rows is checked with one request each.
+// --listing compares against the full library listing instead, but Google
+// truncates that listing for large accounts, so it is report-only in practice.
 func runVerify(database *db.DB, a *auth.Auth, args []string) int {
+	sampleSize := 100
+	listing := false
 	repair := false
-	for _, arg := range args {
-		if arg != "--repair" {
-			fmt.Fprintf(os.Stderr, "verify: unknown argument %q\n", arg)
+
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--repair":
+			repair = true
+		case "--listing":
+			listing = true
+		case "--sample":
+			if i+1 >= len(args) {
+				fmt.Fprintln(os.Stderr, "verify: --sample needs a number")
+				return 2
+			}
+			n, err := strconv.Atoi(args[i+1])
+			if err != nil || n <= 0 {
+				fmt.Fprintf(os.Stderr, "verify: invalid sample size %q\n", args[i+1])
+				return 2
+			}
+			sampleSize = n
+			i++
+		default:
+			fmt.Fprintf(os.Stderr, "verify: unknown argument %q\n", args[i])
 			return 2
 		}
-		repair = true
 	}
 
 	if !a.IsAuthenticated() {
@@ -132,29 +156,64 @@ func runVerify(database *db.DB, a *auth.Auth, args []string) int {
 	}
 
 	ctx := context.Background()
-	res, err := reconcile.Run(ctx, database, a.HTTPClient(ctx), repair)
+	client := a.HTTPClient(ctx)
+
+	if listing {
+		res, err := reconcile.Run(ctx, database, client, repair)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "verify: %v\n", err)
+			return 1
+		}
+
+		fmt.Printf("library items:            %d\n", res.LibraryItems)
+		fmt.Printf("database success rows:    %d\n", res.SuccessRows)
+		fmt.Printf("confirmed (id + filename): %d\n", res.Confirmed)
+		fmt.Printf("matched by filename only: %d\n", res.Rematched)
+		fmt.Printf("never uploaded:           %d\n", len(res.Gaps))
+		if res.Incomplete {
+			fmt.Println()
+			fmt.Println("WARNING: the listing returned fewer items than there are tracked files.")
+			fmt.Println("Google truncates mediaItems.list for large accounts, so 'never uploaded'")
+			fmt.Println("is NOT trustworthy here. Use the default sampling mode instead.")
+		}
+		limit := len(res.Gaps)
+		if limit > 50 {
+			limit = 50
+		}
+		for _, path := range res.Gaps[:limit] {
+			fmt.Printf("  %s\n", path)
+		}
+		if limit < len(res.Gaps) {
+			fmt.Printf("  ... %d more\n", len(res.Gaps)-limit)
+		}
+		if repair && !res.Incomplete {
+			fmt.Printf("repair applied: %d media ids reassigned, %d files re-queued\n", res.Rematched, len(res.GapRows))
+		}
+		return 0
+	}
+
+	lookup := func(ctx context.Context, id string) (sync.MediaItemRef, bool, error) {
+		return sync.GetMediaItem(ctx, client, id)
+	}
+
+	res, err := reconcile.Sample(ctx, database, lookup, sampleSize, repair)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "verify: %v\n", err)
 		return 1
 	}
 
-	fmt.Printf("library items:            %d\n", res.LibraryItems)
-	fmt.Printf("database success rows:    %d\n", res.SuccessRows)
-	fmt.Printf("confirmed (id + filename): %d\n", res.Confirmed)
-	fmt.Printf("matched by filename only: %d\n", res.Rematched)
-	fmt.Printf("never uploaded:           %d\n", len(res.Gaps))
-	limit := len(res.Gaps)
-	if limit > 50 {
-		limit = 50
+	fmt.Printf("sampled success rows: %d\n", res.Checked)
+	fmt.Printf("confirmed:            %d\n", res.Confirmed)
+	fmt.Printf("missing from library: %d\n", len(res.Missing))
+	fmt.Printf("wrong file behind id: %d\n", len(res.Misnamed))
+	for _, path := range res.Missing {
+		fmt.Printf("  MISSING %s\n", path)
 	}
-	for _, path := range res.Gaps[:limit] {
-		fmt.Printf("  %s\n", path)
-	}
-	if limit < len(res.Gaps) {
-		fmt.Printf("  ... %d more\n", len(res.Gaps)-limit)
+	for _, path := range res.Misnamed {
+		fmt.Printf("  MISNAMED %s\n", path)
 	}
 	if repair {
-		fmt.Printf("repair applied: %d media ids reassigned, %d files re-queued\n", res.Rematched, len(res.GapRows))
+		fmt.Printf("repair applied: %d files re-queued\n", len(res.MissingID))
 	}
 
 	return 0
