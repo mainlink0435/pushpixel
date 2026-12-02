@@ -81,6 +81,41 @@ func TestUpsertFile_UpdateExisting(t *testing.T) {
 	}
 }
 
+// TestUpsertFile_ReturnsOwnIDWithOtherRows guards against using
+// last_insert_rowid() to identify the upserted row: SQLite leaves it unchanged
+// when the ON CONFLICT clause performs an UPDATE, which would make every
+// already-tracked file report the id of whichever row was inserted last.
+func TestUpsertFile_ReturnsOwnIDWithOtherRows(t *testing.T) {
+	db := setupDB(t)
+	now := time.Now()
+
+	first, err := db.UpsertFile("/photos/one.jpg", 100, now)
+	if err != nil {
+		t.Fatalf("upsert first: %v", err)
+	}
+	if _, err := db.UpsertFile("/photos/two.jpg", 200, now); err != nil {
+		t.Fatalf("upsert second: %v", err)
+	}
+	if _, err := db.UpsertFile("/photos/three.jpg", 300, now); err != nil {
+		t.Fatalf("upsert third: %v", err)
+	}
+
+	again, err := db.UpsertFile("/photos/one.jpg", 150, now)
+	if err != nil {
+		t.Fatalf("re-upsert first: %v", err)
+	}
+
+	if again.ID != first.ID {
+		t.Errorf("expected id %d for /photos/one.jpg, got %d", first.ID, again.ID)
+	}
+	if again.AbsolutePath != "/photos/one.jpg" {
+		t.Errorf("expected path /photos/one.jpg, got %q", again.AbsolutePath)
+	}
+	if again.FileSize != 150 {
+		t.Errorf("expected size 150, got %d", again.FileSize)
+	}
+}
+
 func TestGetByPath_Found(t *testing.T) {
 	db := setupDB(t)
 	now := time.Now()
